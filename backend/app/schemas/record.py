@@ -21,7 +21,7 @@ class ChatRequest(BaseModel):
 # 3. 响应：AI 的回复与当前提取的信息
 class ChatResponse(BaseModel):
     ai_reply: str = Field(..., description="AI下一步要播报的语音文字")
-    status: str = Field(..., description="当前所处阶段：等待确认/AI询问中/笔录结束")
+    status: str = Field(..., description="当前所处阶段：等待确认/AI询问中/收网中/笔录结束")
     extracted_info: Dict[str, str] = Field(..., description="AI实时提取的关键信息")
 
 

@@ -71,19 +71,19 @@
         <section class="panel queue-panel">
           <div class="section-head compact">
             <div>
-              <span class="section-kicker">待办队列</span>
-              <h2>优先处理</h2>
+              <span class="section-kicker">我的笔录</span>
+              <h2>历史笔录</h2><input id="history-search" v-model="search" aria-label="搜索历史笔录" placeholder="搜索案名、日期或状态">
             </div>
           </div>
 
           <div class="queue-list">
-            <article v-for="item in pendingList" :key="item.title" class="queue-item">
+            <article v-for="item in pendingList" :key="item.id" class="queue-item">
               <div class="queue-main">
-                <span class="queue-badge" :class="item.theme">{{ item.type }}</span>
+                <span class="queue-badge" >{{ item.status }}</span>
                 <h3>{{ item.title }}</h3>
-                <p>{{ item.detail }}</p>
+                <p>{{ item.created.replace("T"," ").slice(0,19) }}</p>
               </div>
-              <button class="mini-btn" @click="openModal">进入</button>
+              <button class="mini-btn" @click="router.push({path:'/record', query:{id:item.id}})">查看</button>
             </article>
           </div>
         </section>
@@ -106,7 +106,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue"
+import request from "@/utils/request"
+import { computed, onMounted, onUnmounted, ref } from "vue"
 import { useRouter } from "vue-router"
 import RecordModal from "@/components/RecordModal.vue"
 
@@ -124,35 +125,21 @@ const features = [
 ]
 const featureModes = ["inquiry", "interrogate", "recording", "case"]
 
-const stats = [
-  { value: "08", label: "待处理笔录" },
-  { value: "03", label: "高优先案件" },
-  { value: "12", label: "今日已归档" },
-  { value: "99%", label: "信息完整率" },
-]
-
-const pendingList = [
-  {
-    type: "询问",
-    theme: "blue",
-    title: "关于某涉案人员情况补充询问",
-    detail: "需要补录身份信息与到场时间，建议优先完成。",
-  },
-  {
-    type: "讯问",
-    theme: "green",
-    title: "证人背景核查记录复核",
-    detail: "当前笔录已生成，待进入页面继续完善对话整理。",
-  },
-  {
-    type: "案件",
-    theme: "orange",
-    title: "案件 A 材料归档检查",
-    detail: "涉及 2 份附件与 1 条 AI 分析摘要，待最终确认。",
-  },
-]
+type Entry = {id:number;title:string;status:string;created:string}
+const records = ref<Entry[]>([])
+const search = ref("")
+const stats = computed(() => [
+  {label:"笔录总数", value:records.value.length},
+  {label:"已结束", value:records.value.filter(r=>r.status==="笔录结束").length}
+])
+const pendingList = computed(() => records.value.filter(r => (r.title+" "+r.status+" "+r.created).includes(search.value.trim())))
+const loadHistory = async () => {
+  try { records.value = (await request.get("/v1/records/history")) as unknown as Entry[] }
+  catch { alert("历史笔录加载失败，请重新登录或重试") }
+}
 
 const openModal = (mode: string | Event = "inquiry") => {
+  if (mode === "case") { document.getElementById("history-search")?.focus(); return }
   selectedMode.value = typeof mode === "string" ? mode : "inquiry"
   showModal.value = true
 }
@@ -174,6 +161,7 @@ onMounted(() => {
     user.value = JSON.parse(storedUser)
   }
 
+  if (localStorage.getItem("token")) loadHistory()
   updateTime()
   timer = setInterval(updateTime, 1000)
 })
@@ -184,7 +172,8 @@ onUnmounted(() => {
   }
 })
 
-const logout = () => {
+const logout = async () => {
+  await request.post("/v1/auth/logout")
   localStorage.removeItem("token")
   localStorage.removeItem("user")
   user.value = null

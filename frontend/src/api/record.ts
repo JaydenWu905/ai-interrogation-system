@@ -30,6 +30,7 @@ export const chatWithAI = (data: {
 }) => {
   return request({
     url: "/v1/records/chat",
+    timeout: 105000,
     method: "POST",
     data
   })

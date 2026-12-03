@@ -1,6 +1,7 @@
 from sqlmodel import SQLModel, Field
 from typing import Optional
 from datetime import datetime
+from sqlalchemy import DateTime
 
 
 # 1. 警员表 (User)
@@ -24,7 +25,7 @@ class Record(SQLModel, table=True):
         default='{"案情": "", "发生时间": "", "发生地点": "", "嫌疑人信息": ""}',
         description="提取的结构化信息 (JSON字符串格式)"
     )
-    created_at: datetime = Field(default_factory=datetime.now, description="创建时间")
+    created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime, description="创建时间")
 
 
 # 3. 新建笔录基础信息表 (RecordCreateInfo)
@@ -38,7 +39,7 @@ class RecordCreateInfo(SQLModel, table=True):
     person_name: str = Field(default="", description="被询问人姓名")
     id_type: str = Field(default="", description="证件类型")
     id_number: str = Field(default="", description="证件号码")
-    created_at: datetime = Field(default_factory=datetime.now, description="创建时间")
+    created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime, description="创建时间")
 
 
 # 4. 电子签名表 (Signature)
@@ -48,4 +49,4 @@ class Signature(SQLModel, table=True):
     signer_type: str = Field(description="签名者类型：被询问人/询问人/记录人")
     signer_name: str = Field(description="签名者姓名")
     signature_data: str = Field(description="签名图片Base64数据（PNG格式）")
-    signed_at: datetime = Field(default_factory=datetime.now, description="签名时间")
+    signed_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime, description="签名时间")

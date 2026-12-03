@@ -19,7 +19,7 @@
             <span class="section-kicker">录音笔录</span>
             <h2>语音转文字笔录</h2>
           </div>
-          <span class="state-pill">{{ isProcessing ? "转写中" : isRecording ? "录音中" : "可编辑" }}</span>
+          <span class="state-pill">{{ isProcessing ? "转写中" : isRecording ? "录音中" : isExportingWord ? "导出中..." : "可编辑" }}</span>
         </div>
 
         <div class="record-context-grid">
@@ -42,10 +42,21 @@
         </div>
 
         <textarea
-          v-model="recordText"
+          v-model="recordText" :readonly="!!recordId || isExportingWord"
           class="record-textarea"
-          placeholder="点击开始录音后，语音转文字内容会直接进入这里；也可以在框内实时修改、补充和整理。"
+          placeholder='点击开始录音后，语音转文字内容会直接进入这里，自动交替添加「问：」「答：」前缀；也可以在框内实时修改、补充和整理。'
         ></textarea>
+
+        <div v-if="recordText.trim()" class="record-window-actions">
+          <button class="soft-btn" @click="goHome">回到主页面</button>
+          <button
+            class="primary-btn"
+            @click="exportVoiceWord"
+            :disabled="isExportingWord || isProcessing"
+          >
+            {{ isExportingWord ? "正在导出Word..." : recordId ? "下载已归档笔录" : "归档并导出 Word" }}
+          </button>
+        </div>
       </section>
 
       <aside class="record-side record-only-side">
@@ -61,13 +72,13 @@
             class="record-btn record-only-record-btn"
             :class="{ recording: isRecording }"
             @click="toggleRecording"
-            :disabled="isProcessing"
+            :disabled="isProcessing || isExportingWord || !!recordId"
           >
             {{ isRecording ? "停止录音" : isProcessing ? "转写中..." : "开始录音" }}
           </button>
 
           <p class="recording-status">
-            {{ isRecording ? "正在采集语音，停止后自动转文字。" : "转写结果会追加到左侧笔录框。" }}
+            {{ isRecording ? "正在采集语音，停止后自动转文字。" : "转写结果会追加到左侧笔录框，编辑后可导出为Word。" }}
           </p>
         </section>
 
@@ -193,7 +204,7 @@
           </section>
 
           <section class="transcript-section">
-            <h4>询问过程</h4>
+            <h4>询问过程</h4><p v-if="transcriptData.voice_text" style="white-space:pre-wrap">{{ transcriptData.voice_text }}</p>
             <div class="qa-record" v-if="!isEditing">
               <div v-for="(pair, index) in transcriptData.qa_pairs" :key="index" class="qa-pair">
                 <p v-if="pair.question"><strong>问：</strong>{{ pair.question }}</p>
@@ -419,7 +430,7 @@
           </section>
 
           <section class="transcript-section">
-            <h4>询问过程</h4>
+            <h4>询问过程</h4><p v-if="transcriptData.voice_text" style="white-space:pre-wrap">{{ transcriptData.voice_text }}</p>
             <div class="qa-record">
               <div v-for="(pair, index) in transcriptData.qa_pairs" :key="index" class="qa-pair">
                 <p v-if="pair.question"><strong>问：</strong>{{ pair.question }}</p>
@@ -532,6 +543,7 @@
 </template>
 
 <script setup lang="ts">
+import request from "@/utils/request"
 import { ref, onMounted, onBeforeUnmount, computed, reactive, nextTick } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { startRecord, chatWithAI, chatWithAudio, speechToText, getTranscript, exportRecordWord, submitSignature, getSignatures, updateTranscript } from "@/api/record"
@@ -616,6 +628,8 @@ const audioChunks = ref<Blob[]>([])
 const reporterInput = ref("")
 const recordId = ref<number | null>(null)
 const isProcessing = ref(false)
+const isExportingWord = ref(false)
+const qaToggle = ref(true)  // true=问, false=答, 自动交替
 const isAiSpeaking = ref(false)
 const isAutoMode = ref(true)
 const isPaused = ref(false)
@@ -654,9 +668,6 @@ const femaleVoiceBlacklist = [
 const isChineseVoice = (voice: SpeechSynthesisVoice) => voice.lang.toLowerCase().startsWith("zh")
 
 // 存储找到的男声
-let cachedMaleVoice: SpeechSynthesisVoice | null = null
-let voiceLoadPromise: Promise<SpeechSynthesisVoice | null> | null = null
-
 const findPreferredMaleVoice = (voices: SpeechSynthesisVoice[]) => {
   // 1. 过滤出所有的中文语音
   const chineseVoices = voices.filter(isChineseVoice)
@@ -699,39 +710,6 @@ const findPreferredMaleVoice = (voices: SpeechSynthesisVoice[]) => {
   return finalVoice
 }
 
-const loadMaleVoiceAsync = (): Promise<SpeechSynthesisVoice | null> => {
-  if (!("speechSynthesis" in window)) return Promise.resolve(null)
-
-  const voices = window.speechSynthesis.getVoices()
-  if (voices.length > 0) {
-    cachedMaleVoice = findPreferredMaleVoice(voices)
-    return Promise.resolve(cachedMaleVoice)
-  }
-
-  // 如果语音列表还没加载，等待 voiceschanged 事件
-  if (voiceLoadPromise) return voiceLoadPromise
-
-  voiceLoadPromise = new Promise((resolve) => {
-    const handler = () => {
-      window.speechSynthesis.removeEventListener("voiceschanged", handler)
-      const loadedVoices = window.speechSynthesis.getVoices()
-      cachedMaleVoice = findPreferredMaleVoice(loadedVoices)
-      voiceLoadPromise = null
-      resolve(cachedMaleVoice)
-    }
-    window.speechSynthesis.addEventListener("voiceschanged", handler)
-
-    // 超时处理
-    setTimeout(() => {
-      window.speechSynthesis.removeEventListener("voiceschanged", handler)
-      voiceLoadPromise = null
-      resolve(null)
-    }, 3000)
-  })
-
-  return voiceLoadPromise
-}
-
 const shouldContinueAutoConversation = (status?: string) => {
   return isAutoMode.value && !isPaused.value && status !== "笔录结束" && status !== "人工干预"
 }
@@ -748,40 +726,57 @@ const speakAiQuestion = async (text?: string, nextStatus?: string) => {
   window.speechSynthesis.cancel()
   isAiSpeaking.value = true
 
-  // 异步加载语音，确保语音列表已准备好
-  const voice = await loadMaleVoiceAsync()
+  const doSpeak = (retryCount: number) => {
+    // 每次 speak 前重新获取语音列表，防止 voice 引用过期
+    const voices = window.speechSynthesis.getVoices()
+    const voice = findPreferredMaleVoice(voices)
 
-  const utterance = new SpeechSynthesisUtterance(text)
-  utterance.lang = "zh-CN"
-  utterance.rate = 0.9  // 稍慢一点，更稳重
-  utterance.pitch = 0.75  // 进一步降低音调，更像男声
+    const utterance = new SpeechSynthesisUtterance(text)
+    utterance.lang = "zh-CN"
+    utterance.rate = 0.9
+    utterance.pitch = 0.75
 
-  if (voice) {
-    utterance.voice = voice
-    utterance.lang = voice.lang || "zh-CN"
-    console.log("🎯 实际使用的语音：", voice.name, "语言：", voice.lang)
-  } else {
-    console.warn("⚠️ 未找到合适的中文语音，使用默认语音")
-  }
-
-  utterance.onend = () => {
-    isAiSpeaking.value = false
-    if (shouldContinueAutoConversation(nextStatus)) {
-      window.setTimeout(() => startRecording('auto'), 300)
+    if (voice && retryCount === 0) {
+      utterance.voice = voice
+      utterance.lang = voice.lang || "zh-CN"
+      console.log("使用语音：", voice.name)
+    } else {
+      // 重试时不指定 voice，让浏览器用默认中文语音
+      console.log(retryCount > 0 ? "重试，使用默认语音" : "未找到男声，使用默认语音")
     }
+
+    utterance.onend = () => {
+      isAiSpeaking.value = false
+      if (shouldContinueAutoConversation(nextStatus)) {
+        window.setTimeout(() => startRecording('auto'), 300)
+      }
+    }
+
+    utterance.onerror = (event) => {
+      console.error("语音合成错误：", event.error, "重试次数：", retryCount)
+      if (retryCount < 1) {
+        // 第一次失败后，100ms 后用默认语音重试一次
+        setTimeout(() => {
+          window.speechSynthesis.cancel()
+          doSpeak(retryCount + 1)
+        }, 100)
+      } else {
+        // 重试也失败，放弃
+        console.error("语音合成彻底失败，请重启浏览器")
+        isAiSpeaking.value = false
+        if (shouldContinueAutoConversation(nextStatus)) {
+          window.setTimeout(() => startRecording('auto'), 300)
+        }
+      }
+    }
+
+    setTimeout(() => {
+      window.speechSynthesis.resume()
+      window.speechSynthesis.speak(utterance)
+    }, 50)
   }
 
-  utterance.onerror = (event) => {
-    console.error("语音合成错误：", event.error)
-    isAiSpeaking.value = false
-  }
-
-  // 使用较长的延迟确保语音设置生效
-  setTimeout(() => {
-    // Chrome 浏览器的一个 bug：需要在 speak 之前先 resume
-    window.speechSynthesis.resume()
-    window.speechSynthesis.speak(utterance)
-  }, 100)
+  doSpeak(0)
 }
 
 const stopAiSpeech = () => {
@@ -948,6 +943,23 @@ const goHome = () => {
   router.push("/")
 }
 
+// 直接导出语音转文字内容为Word（不经LLM）
+const exportVoiceWord = async () => {
+  if (isExportingWord.value || !recordText.value.trim()) return
+  isExportingWord.value = true
+  try {
+    if (!recordId.value) {
+      const result: any = await request.post("/v1/records/voice-archive", {content:recordText.value, info:{
+        case_name:formData.caseName, case_type:formData.caseType, person_type:formData.personType,
+        person_name:formData.personName, id_type:formData.idType, id_number:formData.idNumber
+      }})
+      recordId.value = result.id
+    }
+    await handleExportWord()
+  } catch { alert("语音笔录归档失败，请重试") }
+  finally { isExportingWord.value = false }
+}
+
 // 确认保存笔录
 const confirmSave = async () => {
   try {
@@ -955,10 +967,8 @@ const confirmSave = async () => {
       alert("笔录尚未初始化完成，暂时无法保存")
       return
     }
-
-    alert("当前笔录已创建并自动保存到数据库，可继续询问或返回主页。")
+    alert("笔录已保存到数据库，可继续编辑或返回主页。")
     showSaveModal.value = false
-    router.push("/")
   } catch (error) {
     console.error("保存笔录失败:", error)
     alert("保存失败，请重试")
@@ -1014,9 +1024,12 @@ const transcribeAudio = async (audioFile: File) => {
     const transcript = (response?.text || response?.data?.text || response?.transcript || "").trim()
     if (isRecordOnlyMode.value) {
       if (transcript) {
+        const prefix = qaToggle.value ? "问：" : "答："
+        qaToggle.value = !qaToggle.value
+        const line = `${prefix}${transcript}`
         recordText.value = recordText.value
-          ? `${recordText.value.trimEnd()}\n${transcript}`
-          : transcript
+          ? `${recordText.value.trimEnd()}\n${line}`
+          : line
       }
       return
     }
@@ -1122,24 +1135,23 @@ const sendMessage = async () => {
 onMounted(() => {
   // 预加载语音列表
   if ("speechSynthesis" in window) {
-    // 某些浏览器需要等待 voiceschanged 事件
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices()
       if (voices.length > 0) {
-        cachedMaleVoice = findPreferredMaleVoice(voices)
-        console.log("语音列表已加载，共", voices.length, "个语音")
-        console.log("选择的男声：", cachedMaleVoice?.name || "未找到")
+        const voice = findPreferredMaleVoice(voices)
+        console.log("语音列表已加载，共", voices.length, "个语音，男声：", voice?.name || "未找到")
       }
     }
-
-    // 立即尝试加载
     loadVoices()
-
-    // 监听语音列表变化（某些浏览器异步加载）
     window.speechSynthesis.addEventListener("voiceschanged", loadVoices)
   }
 
-  if (!isRecordOnlyMode.value) {
+  if (route.query.id) {
+    isAutoMode.value = false
+    isPaused.value = true
+    recordId.value = Number(route.query.id)
+    openTranscriptPreview()
+  } else if (!isRecordOnlyMode.value) {
     initRecord()
   }
 })
@@ -1170,7 +1182,16 @@ const resume = () => {
   console.log("继续")
 }
 const print = () => openTranscriptPreview()
-const finish = () => console.log("结束")
+const finish = async () => {
+  if (!recordId.value || isProcessing.value || !confirm("结束并归档这份笔录？")) return
+  isPaused.value = true
+  stopRecording(false)
+  window.speechSynthesis?.cancel()
+  try {
+    await request.post(`/v1/records/${recordId.value}/archive`)
+    await router.push("/")
+  } catch { alert("归档失败，请重试") }
+}
 
 // ========== 签名相关功能 ==========
 
@@ -1573,6 +1594,22 @@ const removeQaPair = (index: number) => {
   margin: 14px 0 0;
   color: var(--text-soft);
   line-height: 1.7;
+}
+
+.export-section {
+  margin-bottom: 20px;
+}
+
+.export-word-btn {
+  width: 100%;
+  height: 52px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.export-word-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .record-editor,

@@ -4,6 +4,9 @@ from sqlmodel import Session, select
 # 引入契约（用于校验输入输出）
 from app.schemas.user import LoginRequest, LoginResponse, UserInfo
 # 引入数据库模型和连接工具
+from app.api.deps import issue_session, revoke_session
+from fastapi import Header
+from manage_user import matches, encode
 from app.models import User
 from app.database import get_session
 router = APIRouter(prefix="/auth", tags=["权限与登录模块"])
@@ -22,20 +25,22 @@ async def login(
     db_user = session.exec(statement).first() #这行代码会返回一个 User 对象，或者 None(没这个人)
     
     # 2. 查无此人，或者密码对不上
-    if not db_user or db_user.password != req.password:
+    if not db_user or not matches(req.password, db_user.password):
         raise HTTPException(status_code=401, detail="警号或密码错误，请重试！")
     
     # 3. 登录成功，签发 Token (这部分“记住我”的逻辑完全不用动)
+    if not db_user.password.startswith('scrypt:'):
+        db_user.password = encode(req.password)
+        session.add(db_user)
+        session.commit()
     if req.remember_me:
         expire_seconds = 3 * 24 * 60 * 60
-        fake_token = f"token_for_{req.police_number}_3days"
     else:
         expire_seconds = 2 * 60 * 60
-        fake_token = f"token_for_{req.police_number}_2hours"
     
     # 4. 把从数据库里捞出来的真实姓名和部门，打包返回给前端
     return LoginResponse(
-        token=fake_token,
+        token=issue_session(db_user.police_number, expire_seconds),
         expires_in=expire_seconds,
         user=UserInfo(
             police_number=db_user.police_number,
@@ -43,3 +48,8 @@ async def login(
             department=db_user.department   # <--- 直接读取数据库对象的属性
         )
     )
+
+@router.post("/logout")
+def logout(x_token: str = Header(default="")):
+    revoke_session(x_token)
+    return {"ok": True}

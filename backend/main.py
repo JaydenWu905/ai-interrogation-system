@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+import os
 import uvicorn
 
 # 引入我们刚才写的业务路由
@@ -12,7 +13,8 @@ from app.database import create_db_and_tables, seed_test_data
 async def lifespan(app: FastAPI):
     print("⏳ 正在初始化数据库...")
     create_db_and_tables() # 自动建表
-    seed_test_data()       # 自动注入测试账号
+    if os.getenv("BILU_DEMO") == "1":
+        seed_test_data()
     print("✅ 数据库准备就绪！")
     yield
     print("🛑 服务器正在关闭...")

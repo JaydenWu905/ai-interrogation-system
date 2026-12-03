@@ -1,3 +1,4 @@
+import asyncio
 import json
 import io
 import re
@@ -25,9 +26,10 @@ STATUS_WITNESS_OPENING_1 = "证人_告知如实作证义务"
 STATUS_WITNESS_OPENING_2 = "证人_宣读权利义务告知书"
 STATUS_WITNESS_OPENING_3 = "证人_确认健康状况"
 STATUS_WITNESS_OPENING_4 = "证人_确认可接受询问"
-STATUS_WITNESS_OPENING_5 = "证人_采集个人信息"
+STATUS_WITNESS_OPENING_5 = "受害人_采集个人信息"
 STATUS_CASE_STATEMENT = "案情陈述中"
 STATUS_AI_ASKING = "AI询问中"
+STATUS_CLOSING = "收网中"
 STATUS_MANUAL_INTERVENTION = "人工干预"
 STATUS_FINISHED = "笔录结束"
 
@@ -43,7 +45,8 @@ FIXED_CLOSING = "你还有什么需要补充说明的吗？如果以上笔录核
 
 client = AsyncOpenAI(
     api_key=LLM_API_KEY,
-    base_url=LLM_BASE_URL
+    base_url=LLM_BASE_URL,
+    max_retries=0,
 )
 
 
@@ -197,8 +200,7 @@ async def start_record(
     token: str = Depends(verify_token),
     session: Session = Depends(get_session)
 ):
-    parts = token.split("_")
-    police_number = parts[2] if len(parts) >= 3 else "unknown_police"
+    police_number = token
 
     initial_info = build_initial_extracted_info(req)
     opening_text = OPENING_STEPS[STATUS_WITNESS_OPENING_1]
@@ -242,11 +244,13 @@ async def start_record(
     }
 
 
-async def process_chat_message(record_id: int, reporter_text: str, session: Session) -> ChatResponse:
+async def process_chat_message(record_id: int, reporter_text: str, session: Session, token: str) -> ChatResponse:
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
+    if db_record.status == STATUS_FINISHED:
+        raise HTTPException(409, "这份笔录已经归档")
     user_text = reporter_text.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="识别内容为空，请重新录音")
@@ -269,9 +273,7 @@ async def process_chat_message(record_id: int, reporter_text: str, session: Sess
     if matched:
         ai_reply = rule_reply
         new_status = rule_status
-        # 规则匹配时，直接将书面化的语音内容写入笔录
-        formalized_text = await formalize_text_async(user_text)
-        db_record.content += f"\n{respondent_label}：{formalized_text}"
+        db_record.content += f"\n{respondent_label}：{user_text}"
     else:
         system_prompt = get_interrogation_prompt(
             current_status,
@@ -281,7 +283,10 @@ async def process_chat_message(record_id: int, reporter_text: str, session: Sess
         )
 
         try:
-            response = await client.chat.completions.create(
+            system_prompt += "\n在同一个 JSON 中附上 formalized_answer，只整理本轮回答的口语重复，保留原意。"
+            if LLM_MODEL.split(":")[0].lower() == "qwen3":
+                system_prompt += "\n/no_think"
+            response = await asyncio.wait_for(client.chat.completions.create(
                 model=LLM_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -290,10 +295,9 @@ async def process_chat_message(record_id: int, reporter_text: str, session: Sess
                 temperature=0.1,
                 response_format={"type": "json_object"},
                 max_tokens=800
-            )
+            ), timeout=90)
 
             ai_response_text = response.choices[0].message.content
-            print(f"🕵️‍♂️ 大模型原始回复内容是：\n{ai_response_text}\n")
 
             start_idx = ai_response_text.find('{')
             end_idx = ai_response_text.rfind('}')
@@ -313,6 +317,8 @@ async def process_chat_message(record_id: int, reporter_text: str, session: Sess
             new_status = result_data.get("new_status") or result_data.get("status", current_status)
             new_extracted_info = result_data.get("extracted_info") or current_extracted_info
 
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="本地模型在 90 秒内未完成推理，本轮尚未保存。")
         except Exception as e:
             print(f"大模型调用失败: {e}")
             raise HTTPException(status_code=500, detail="AI 大脑暂时开小差了，请稍后再试。")
@@ -325,11 +331,11 @@ async def process_chat_message(record_id: int, reporter_text: str, session: Sess
                 db_record.content += f"\n{respondent_label}：{person_intro}"
             else:
                 # 如果还没提取到足够信息，先用书面化原文
-                formalized_text = await formalize_text_async(user_text)
+                formalized_text = result_data.get("formalized_answer") or user_text
                 db_record.content += f"\n{respondent_label}：{formalized_text}"
         else:
             # 其他阶段：直接将语音转文字内容书面化后写入笔录
-            formalized_text = await formalize_text_async(user_text)
+            formalized_text = result_data.get("formalized_answer") or user_text
             db_record.content += f"\n{respondent_label}：{formalized_text}"
 
     db_record.content += f"\nAI警官：{ai_reply}"
@@ -352,7 +358,7 @@ async def chat_with_ai(
     token: str = Depends(verify_token),
     session: Session = Depends(get_session)
 ):
-    return await process_chat_message(req.record_id, req.reporter_text, session)
+    return await process_chat_message(req.record_id, req.reporter_text, session, token)
 
 
 @router.post("/chat-audio", response_model=ChatAudioResponse, summary="3. 语音输入并自动进入 AI 对话")
@@ -363,7 +369,7 @@ async def chat_with_audio(
     session: Session = Depends(get_session)
 ):
     transcript = (await transcribe_upload_file(file)).strip()
-    chat_response = await process_chat_message(record_id, transcript, session)
+    chat_response = await process_chat_message(record_id, transcript, session, token)
 
     return ChatAudioResponse(
         transcript=transcript,
@@ -508,7 +514,7 @@ def formalize_text_sync(text: str) -> str:
 def format_transcript(record: Record, create_info: RecordCreateInfo | None) -> dict:
     extracted = parse_extracted_info(record.extracted_info)
     person_type = create_info.person_type.strip() if create_info and create_info.person_type else "被询问人"
-    person_labels = ["嫌疑人", "证人", "目击者", "受害人", "被询问人", person_type]
+    person_labels = ["答", "嫌疑人", "证人", "目击者", "受害人", "被询问人", person_type]
 
     qa_pairs = []
     current_question = None
@@ -518,10 +524,10 @@ def format_transcript(record: Record, create_info: RecordCreateInfo | None) -> d
         line = line.strip()
         if not line:
             continue
-        if line.startswith("AI警官："):
+        if line.startswith(("AI警官：", "问：")):
             if current_question:
                 qa_pairs.append({"question": current_question, "answer": ""})
-            current_question = line.replace("AI警官：", "", 1)
+            current_question = line.split("：", 1)[1]
         elif answer_pattern.match(line):
             answer = answer_pattern.sub("", line, count=1)
             if current_question:
@@ -578,7 +584,8 @@ def format_transcript(record: Record, create_info: RecordCreateInfo | None) -> d
         "person_info": person_info,
         "person_intro": person_intro,
         "case_info": case_info,
-        "qa_pairs": qa_pairs,
+        "qa_pairs": [] if extracted.get("_voice") else qa_pairs,
+        "voice_text": record.content if extracted.get("_voice") else "",
         "status": record.status,
     }
 
@@ -590,7 +597,7 @@ async def get_transcript(
     session: Session = Depends(get_session)
 ):
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
     statement = select(RecordCreateInfo).where(RecordCreateInfo.record_id == record_id)
@@ -612,8 +619,11 @@ async def update_transcript(
 ):
     """更新笔录的个人信息和案件要素信息"""
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
+
+    if db_record.status == STATUS_FINISHED:
+        raise HTTPException(409, "归档笔录只读")
 
     # 获取当前的 extracted_info
     try:
@@ -668,25 +678,26 @@ async def update_transcript(
     # 更新问答对（如果有）
     qa_pairs = update_data.get("qa_pairs", [])
     if qa_pairs:
-        # 重建 content 中的问答记录
+        # 获取被询问人标签
+        respondent_label = get_respondent_label(session, record_id)
+
+        # 重建 content 中的问答记录，使用与原始 content 相同的前缀
         new_content_lines = []
         for pair in qa_pairs:
             if pair.get("question"):
-                new_content_lines.append(f"问：{pair['question']}")
+                new_content_lines.append(f"AI警官：{pair['question']}")
             if pair.get("answer"):
-                new_content_lines.append(f"答：{pair['answer']}")
+                new_content_lines.append(f"{respondent_label}：{pair['answer']}")
 
-        # 保留原有的案件基础信息部分
+        # 保留原有的案件基础信息部分（前7行是案件基础信息）
         original_content = db_record.content or ""
         header_lines = []
         for line in original_content.split("\n"):
             if line.startswith("案件基础信息：") or line.startswith("案件类型：") or line.startswith("案件名称：") or line.startswith("被询问人") or line.startswith("证件"):
                 header_lines.append(line)
-            elif not line.startswith("问：") and not line.startswith("答："):
-                header_lines.append(line)
 
-        # 组合新内容
-        db_record.content = "\n".join(header_lines[:6]) + "\n" + "\n".join(new_content_lines)
+        # 组合新内容：保留头部信息 + 重新构建的问答记录
+        db_record.content = "\n".join(header_lines) + "\n" + "\n".join(new_content_lines)
 
     # 保存更新
     db_record.extracted_info = json.dumps(extracted_info, ensure_ascii=False)
@@ -729,6 +740,150 @@ async def export_record_to_word(
         # 关键：设置东亚文字字体（中文）
         run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
 
+    def set_paragraph_spacing(paragraph, line_spacing: float = 1.25):
+        paragraph.paragraph_format.space_before = Pt(0)
+        paragraph.paragraph_format.space_after = Pt(0)
+        paragraph.paragraph_format.line_spacing = line_spacing
+
+    def add_line_border(paragraph):
+        """给整段添加底边框，形成纸质笔录的整行下划线。"""
+        from docx.oxml import OxmlElement
+
+        p_pr = paragraph._p.get_or_add_pPr()
+        p_bdr = p_pr.find(qn("w:pBdr"))
+        if p_bdr is None:
+            p_bdr = OxmlElement("w:pBdr")
+            p_pr.append(p_bdr)
+
+        bottom = p_bdr.find(qn("w:bottom"))
+        if bottom is None:
+            bottom = OxmlElement("w:bottom")
+            p_bdr.append(bottom)
+        bottom.set(qn("w:val"), "single")
+        bottom.set(qn("w:sz"), "8")
+        bottom.set(qn("w:space"), "2")
+        bottom.set(qn("w:color"), "000000")
+
+    def add_text_run(paragraph, text: str, size: int = 12, bold: bool = False, underline: bool = False):
+        run = paragraph.add_run(text)
+        set_chinese_font(run, "仿宋", size, bold)
+        run.font.underline = underline
+        return run
+
+    def add_underlined_line(label: str, value: str = "", suffix: str = "", size: int = 12):
+        p = doc.add_paragraph()
+        set_paragraph_spacing(p, 1.25)
+        add_line_border(p)
+        if label.startswith("时间"):
+            parts = [(label, False)]
+            add_datetime_parts(parts, value)
+            if suffix.startswith(" 至 "):
+                parts.append((" 至 ", False))
+                add_datetime_parts(parts, suffix.replace(" 至 ", "", 1))
+            elif suffix:
+                parts.append((suffix, False))
+            for text, underline in parts:
+                add_text_run(p, text, size, underline=underline)
+            return p
+        if "询问人" in label or "记录人" in label:
+            add_text_run(p, label, size)
+            officer_number = value.replace("警号", "", 1).strip() if value.startswith("警号") else value
+            add_text_run(p, "警号 ", size)
+            add_text_run(p, officer_number, size, underline=True)
+            if "工作单位" in suffix:
+                work_unit = suffix.split("工作单位", 1)[1].strip()
+                add_text_run(p, " 工作单位 ", size)
+                add_text_run(p, work_unit, size, underline=True)
+            elif suffix:
+                add_text_run(p, suffix, size)
+            return p
+        if label.startswith("被询问人"):
+            add_text_run(p, label, size)
+            add_text_run(p, value, size, underline=True)
+            match = re.search(r"性别\s*(.*?)\s*年龄\s*(.*?)\s*岁\s*出生日期\s*(.*)", suffix or "")
+            if match:
+                gender, age, birth_date = match.groups()
+                age = age[:-1] if age.endswith("岁") else age
+                add_text_run(p, " 性别 ", size)
+                add_text_run(p, gender, size, underline=True)
+                add_text_run(p, " 年龄 ", size)
+                add_text_run(p, age, size, underline=True)
+                add_text_run(p, " 岁 出生日期 ", size)
+                add_text_run(p, birth_date, size, underline=True)
+            elif suffix:
+                add_text_run(p, suffix, size)
+            return p
+        add_text_run(p, label, size)
+        if value:
+            add_text_run(p, value, size, underline=True)
+        if suffix:
+            add_text_run(p, suffix, size)
+        return p
+
+    def add_info_parts(parts: list[tuple[str, bool]], size: int = 12):
+        p = doc.add_paragraph()
+        set_paragraph_spacing(p, 1.25)
+        add_line_border(p)
+        for text, underline in parts:
+            add_text_run(p, text, size, underline=underline)
+        return p
+
+    def add_datetime_parts(parts: list[tuple[str, bool]], value: str):
+        match = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2})时(\d{1,2})分", value or "")
+        if not match:
+            parts.append((value or "", True))
+            return
+        year, month, day, hour, minute = match.groups()
+        for text, underline in [
+            (year, True), (" 年 ", False),
+            (month.zfill(2), True), (" 月 ", False),
+            (day.zfill(2), True), (" 日 ", False),
+            (hour.zfill(2), True), (" 时 ", False),
+            (minute.zfill(2), True), (" 分", False),
+        ]:
+            parts.append((text, underline))
+
+    # A4纸可用宽度约16.3cm，12pt仿宋约38个中文字 = 76宽度单位
+    FULL_LINE_WIDTH = 76
+
+    def split_text_by_width(text: str, width: int = None) -> list[str]:
+        if width is None:
+            width = FULL_LINE_WIDTH
+        chunks = []
+        current = ""
+        current_width = 0
+        for char in text:
+            char_width = 1 if char.isascii() else 2
+            if current and current_width + char_width > width:
+                chunks.append(current)
+                current = char
+                current_width = char_width
+            else:
+                current += char
+                current_width += char_width
+        if current:
+            chunks.append(current)
+        return chunks or [""]
+
+    def add_body_line(text: str, size: int = 12, bold_prefix: bool = False):
+        lines = split_text_by_width(text)
+        first_paragraph = None
+        for index, line in enumerate(lines):
+            p = doc.add_paragraph()
+            set_paragraph_spacing(p, 1.35)
+            add_line_border(p)
+            if first_paragraph is None:
+                first_paragraph = p
+            if index > 0:
+                add_text_run(p, "    ", size, underline=True)
+            if index == 0 and bold_prefix and "：" in line:
+                prefix, rest = line.split("：", 1)
+                add_text_run(p, f"{prefix}：", size, True)
+                add_text_run(p, rest, size, underline=True)
+            else:
+                add_text_run(p, line, size, underline=True)
+        return first_paragraph
+
     def base64_to_docx_image(base64_data: str, max_width_cm: float = 4.0, max_height_cm: float = 1.5):
         """将 Base64 图片数据转换为 docx 可用的图片流"""
         try:
@@ -743,7 +898,7 @@ async def export_record_to_word(
             return None, None, None
 
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
     statement = select(RecordCreateInfo).where(RecordCreateInfo.record_id == record_id)
@@ -762,96 +917,69 @@ async def export_record_to_word(
 
     doc = Document()
     for section in doc.sections:
-        section.top_margin = Cm(2.5)
-        section.bottom_margin = Cm(2.5)
-        section.left_margin = Cm(3)
-        section.right_margin = Cm(2.5)
+        section.top_margin = Cm(2.0)
+        section.bottom_margin = Cm(1.8)
+        section.left_margin = Cm(2.5)
+        section.right_margin = Cm(2.2)
+
+    top_para = doc.add_paragraph()
+    top_para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    set_paragraph_spacing(top_para, 1)
+    add_text_run(top_para, "第", 12)
+    add_text_run(top_para, "    ", 12, underline=True)
+    add_text_run(top_para, "次", 12)
 
     title_para = doc.add_paragraph()
     title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title_run = title_para.add_run("询 问 笔 录")
     set_chinese_font(title_run, "黑体", 22, True)
+    set_paragraph_spacing(title_para, 1.8)
 
-    doc.add_paragraph()
-    for line in [
-        f"时    间：{header['record_time']}",
-        f"地    点：{header['record_location']}",
-        f"询 问 人：{header['interrogator']}",
-        f"记 录 人：{header['recorder']}",
-        f"案件名称：{header['case_name']}",
-    ]:
-        p = doc.add_paragraph()
-        run = p.add_run(line)
-        set_chinese_font(run, "仿宋", 12)
+    add_underlined_line("时间 ", header["record_time"], " 至 " + header["record_time"])
+    add_underlined_line("地点 ", header["record_location"])
+    add_underlined_line("询问人（签名） ", header["interrogator"], " 工作单位 新城区公安分局刑警大队")
+    add_underlined_line("记录人（签名） ", header["recorder"], " 工作单位 新城区公安分局刑警大队")
+    add_underlined_line(
+        "被询问人 ",
+        person_info["姓名"],
+        f" 性别 {person_info['性别']} 年龄 {person_info['年龄']} 岁 出生日期 {person_info['出生日期']}"
+    )
+    add_underlined_line(
+        "身份证件种类及号码 ",
+        f"居民身份证：{person_info['身份证件号码']}",
+        f" □是 ☑否人大代表" if person_info["是否为人大代表"] != "是" else " ☑是 □否人大代表"
+    )
+    add_underlined_line("现 住 址 ", person_info["现住址"])
+    add_underlined_line("联系方式 ", person_info["联系方式"])
+    add_underlined_line("户籍所在地 ", person_info["户籍所在地"])
+    add_underlined_line(
+        f"（{person_info['姓名'] or '被询问人'}）的被询问人于 ",
+        header["record_time"],
+        " 到达，离开时间以实际签名确认为准。"
+    )
 
-    doc.add_paragraph()
-    p = doc.add_paragraph()
-    run = p.add_run("被询问人基本信息：")
-    set_chinese_font(run, "黑体", 14, True)
+    add_body_line("注：1、本次询问已确认被询问人有必要的饮食和休息的权利。")
 
-    table = doc.add_table(rows=5, cols=4)
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.style = "Table Grid"
-    person_table_data = [
-        ["姓  名", person_info["姓名"], "性  别", person_info["性别"]],
-        ["年  龄", person_info["年龄"], "出生日期", person_info["出生日期"]],
-        ["身份证件号码", person_info["身份证件号码"], "是否为人大代表", person_info["是否为人大代表"]],
-        ["现 住 址", person_info["现住址"], "联系方式", person_info["联系方式"]],
-        ["户籍所在地", person_info["户籍所在地"], "", ""],
-    ]
-    for row_idx, row_data in enumerate(person_table_data):
-        for col_idx, cell_text in enumerate(row_data):
-            cell = table.cell(row_idx, col_idx)
-            cell.text = cell_text
-            for paragraph in cell.paragraphs:
-                for run in paragraph.runs:
-                    set_chinese_font(run, "仿宋", 11)
-    table.cell(4, 1).merge(table.cell(4, 3))
-
-    doc.add_paragraph()
-    p = doc.add_paragraph()
-    run = p.add_run("案件要素摘要：")
-    set_chinese_font(run, "黑体", 14, True)
-
-    for key, value in case_info.items():
-        if value and value != "未知":
-            p = doc.add_paragraph()
-            run = p.add_run(f"【{key}】{value}")
-            set_chinese_font(run, "仿宋", 12)
-
-    doc.add_paragraph()
-    p = doc.add_paragraph()
-    run = p.add_run("询问过程：")
-    set_chinese_font(run, "黑体", 14, True)
-
+    if parse_extracted_info(db_record.extracted_info).get("_voice"):
+        for line in db_record.content.splitlines():
+            add_body_line(line)
+        qa_pairs = []
     for pair in qa_pairs:
         if pair["question"]:
-            p = doc.add_paragraph()
-            run = p.add_run(f"问：{pair['question']}")
-            set_chinese_font(run, "仿宋", 12, True)
+            add_body_line(f"问：{pair['question']}", bold_prefix=True)
         if pair["answer"]:
-            p = doc.add_paragraph()
-            run = p.add_run(f"答：{pair['answer']}")
-            set_chinese_font(run, "仿宋", 12)
+            add_body_line(f"答：{pair['answer']}", bold_prefix=True)
 
-    doc.add_paragraph()
-    doc.add_paragraph()
-
-    # 结束语
-    p = doc.add_paragraph()
-    run = p.add_run("以上笔录我已看过（向我宣读过），和我说的相符。")
-    set_chinese_font(run, "仿宋", 12)
-
-    doc.add_paragraph()
-    doc.add_paragraph()
+    add_body_line("以上笔录我已看过（向我宣读过），和我说的相符。")
 
     # 签名区域 - 带签名图片（仅被询问人签名）
     signature_types = [
-        ("被询问人", "被询问人签名（捺手印）："),
+        ("被询问人", "被询问人："),
     ]
 
     for signer_type, label_text in signature_types:
         p = doc.add_paragraph()
+        set_paragraph_spacing(p, 1.25)
         run = p.add_run(label_text)
         set_chinese_font(run, "仿宋", 12)
 
@@ -872,6 +1000,10 @@ async def export_record_to_word(
             set_chinese_font(run, "仿宋", 12)
 
         doc.add_paragraph()
+
+    footer_para = doc.add_paragraph()
+    footer_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    add_text_run(footer_para, "第    页 共    页", 12)
 
     file_stream = io.BytesIO()
     doc.save(file_stream)
@@ -901,7 +1033,7 @@ async def submit_signature(
     前端通过 Canvas 采集手写签名，转为 Base64 图片数据后提交
     """
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
     # 检查笔录是否已结束
@@ -951,7 +1083,7 @@ async def get_signatures(
     获取指定笔录的所有签名记录
     """
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
     statement = select(Signature).where(Signature.record_id == record_id)
@@ -989,7 +1121,7 @@ async def get_signature_image(
     signer_type: 被询问人/询问人/记录人
     """
     db_record = session.get(Record, record_id)
-    if not db_record:
+    if not db_record or db_record.police_number != token:
         raise HTTPException(status_code=404, detail="找不到该笔录ID")
 
     statement = select(Signature).where(
@@ -1011,3 +1143,34 @@ async def get_signature_image(
             "signed_at": signature.signed_at.strftime("%Y-%m-%d %H:%M:%S")
         }
     }
+
+@router.get("/history")
+def history(token: str = Depends(verify_token), session: Session = Depends(get_session)):
+    rows = session.exec(select(Record).where(Record.police_number == token).order_by(Record.id.desc())).all()
+    return [{"id": r.id, "title": r.title, "status": r.status, "created": r.created_at} for r in rows]
+
+
+@router.post("/{record_id}/archive")
+def archive(record_id: int, token: str = Depends(verify_token), session: Session = Depends(get_session)):
+    row = session.get(Record, record_id)
+    if not row or row.police_number != token:
+        raise HTTPException(404, "找不到笔录")
+    row.status = STATUS_FINISHED
+    session.commit()
+    return {"status": STATUS_FINISHED}
+
+
+@router.post("/voice-archive")
+def archive_voice(payload: dict, token: str = Depends(verify_token), session: Session = Depends(get_session)):
+    text = payload.get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(400, "笔录内容为空")
+    req = RecordStartRequest(**payload.get("info", {}))
+    row = Record(police_number=token, title=req.case_name or "语音笔录", content=text,
+                 status=STATUS_FINISHED, extracted_info=json.dumps({**build_initial_extracted_info(req), "_voice": True}, ensure_ascii=False))
+    session.add(row)
+    session.flush()
+    session.add(RecordCreateInfo(record_id=row.id, police_number=token, **req.model_dump(include={'case_type','case_name','person_type','person_name','id_type','id_number'})))
+    session.commit()
+    session.refresh(row)
+    return {"id": row.id}
